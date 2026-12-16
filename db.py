@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -89,6 +90,9 @@ class BotDatabase:
                 CREATE TABLE IF NOT EXISTS messages (
                     id {id_col},
                     owner_msg_id {int_type} NOT NULL,
+                    info_msg_id {int_type},
+                    meta_msg_id {int_type},
+                    request_id TEXT,
                     sender_id {int_type} NOT NULL,
                     chat_id {int_type},
                     sender_username TEXT,
@@ -99,23 +103,18 @@ class BotDatabase:
                 )
                 """
             )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_messages_owner_msg_id
-                ON messages (owner_msg_id)
-                """
-            )
-            conn.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS blocked_users (
-                    user_id {int_type} PRIMARY KEY,
-                    blocked_at TEXT NOT NULL
-                )
-                """
-            )
 
-            # Lightweight migration for existing SQLite DBs created before chat_id/message_type existed
-            if not self.is_postgres:
+            # Migrations for existing PostgreSQL / SQLite DBs before creating indexes
+            if self.is_postgres:
+                conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT")
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_type TEXT NOT NULL DEFAULT 'text'"
+                )
+                conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS content_preview TEXT")
+                conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS request_id TEXT")
+                conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS info_msg_id BIGINT")
+                conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS meta_msg_id BIGINT")
+            else:
                 cols = {
                     row["name"]
                     for row in conn.execute("PRAGMA table_info(messages)").fetchall()
@@ -128,6 +127,45 @@ class BotDatabase:
                     )
                 if "content_preview" not in cols:
                     conn.execute("ALTER TABLE messages ADD COLUMN content_preview TEXT")
+                if "request_id" not in cols:
+                    conn.execute("ALTER TABLE messages ADD COLUMN request_id TEXT")
+                if "info_msg_id" not in cols:
+                    conn.execute("ALTER TABLE messages ADD COLUMN info_msg_id INTEGER")
+                if "meta_msg_id" not in cols:
+                    conn.execute("ALTER TABLE messages ADD COLUMN meta_msg_id INTEGER")
+
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_owner_msg_id
+                ON messages (owner_msg_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_info_msg_id
+                ON messages (info_msg_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_meta_msg_id
+                ON messages (meta_msg_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_request_id
+                ON messages (request_id)
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS blocked_users (
+                    user_id {int_type} PRIMARY KEY,
+                    blocked_at TEXT NOT NULL
+                )
+                """
+            )
 
     def _upsert_user(
         self,
@@ -176,6 +214,28 @@ class BotDatabase:
         ).fetchone()
         return int(row["start_count"]) if row else start_inc
 
+    def generate_request_id(self) -> str:
+        """Generate a unique 6-digit request ID formatted like '#123456'."""
+        p = "%s" if self.is_postgres else "?"
+        with self._connect() as conn:
+            for _ in range(25):
+                candidate = f"#{secrets.randbelow(900_000) + 100_000}"
+                row = conn.execute(
+                    f"SELECT 1 FROM messages WHERE request_id = {p} LIMIT 1",
+                    (candidate,),
+                ).fetchone()
+                if row is None:
+                    return candidate
+
+            while True:
+                candidate = f"#{secrets.randbelow(90_000_000) + 10_000_000}"
+                row = conn.execute(
+                    f"SELECT 1 FROM messages WHERE request_id = {p} LIMIT 1",
+                    (candidate,),
+                ).fetchone()
+                if row is None:
+                    return candidate
+
     def record_start(
         self,
         user_id: int,
@@ -216,6 +276,9 @@ class BotDatabase:
         chat_id: int | None = None,
         message_type: str = "text",
         content_preview: str | None = None,
+        request_id: str | None = None,
+        info_msg_id: int | None = None,
+        meta_msg_id: int | None = None,
     ) -> None:
         """Store a forwarded message mapping and update the sender's user record."""
         now = datetime.now(timezone.utc).isoformat()
@@ -234,13 +297,17 @@ class BotDatabase:
             conn.execute(
                 f"""
                 INSERT INTO messages (
-                    owner_msg_id, sender_id, chat_id, sender_username,
-                    sender_name, message_type, content_preview, created_at
+                    owner_msg_id, info_msg_id, meta_msg_id, request_id,
+                    sender_id, chat_id, sender_username, sender_name,
+                    message_type, content_preview, created_at
                 )
-                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
                 """,
                 (
                     owner_msg_id,
+                    info_msg_id,
+                    meta_msg_id,
+                    request_id,
                     sender_id,
                     resolved_chat_id,
                     sender_username,
@@ -252,12 +319,18 @@ class BotDatabase:
             )
 
     def get_sender_for_owner_message(self, owner_msg_id: int) -> int | None:
-        """Return the original sender's Telegram user ID for a given owner message ID."""
+        """Return the original sender's Telegram user ID for any related owner message ID."""
         p = "%s" if self.is_postgres else "?"
         with self._connect() as conn:
             row = conn.execute(
-                f"SELECT sender_id FROM messages WHERE owner_msg_id = {p} ORDER BY id DESC LIMIT 1",
-                (owner_msg_id,),
+                f"""
+                SELECT sender_id
+                FROM messages
+                WHERE owner_msg_id = {p} OR info_msg_id = {p} OR meta_msg_id = {p}
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (owner_msg_id, owner_msg_id, owner_msg_id),
             ).fetchone()
             return int(row["sender_id"]) if row else None
 
