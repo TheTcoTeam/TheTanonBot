@@ -1,4 +1,4 @@
-"""Telegram Inbox Bot (Persian): tracks /start events, shows sender identity to owner, and persists to Postgres/SQLite."""
+"""Telegram Inbox Bot (Persian): tracks /start events, separates anonymous messages from sender identity, and persists to Postgres/SQLite."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ import json
 import logging
 import os
 import signal
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import tornado.web
 from dotenv import load_dotenv
@@ -36,6 +38,11 @@ BASE_DIR = Path(__file__).parent
 load_dotenv(BASE_DIR / ".env")
 
 db = BotDatabase(BASE_DIR / "inbox_bot.db")
+
+try:
+    IRAN_TZ: ZoneInfo | timezone = ZoneInfo("Asia/Tehran")
+except ZoneInfoNotFoundError:
+    IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 
 def get_owner_id() -> int | None:
@@ -74,18 +81,94 @@ async def get_owner_display_handle(context: ContextTypes.DEFAULT_TYPE, owner_id:
     return "مالک ربات"
 
 
-def format_sender_header(user: User, chat_id: int, title: str = "📩 پیام جدید دریافت شد") -> str:
+def format_sent_timestamps(sent_at: datetime | None = None) -> tuple[str, str]:
+    """Return (iran_time_str, utc_time_str) formatted as YYYY-MM-DD HH:MM:SS."""
+    if sent_at is None:
+        utc_dt = datetime.now(timezone.utc)
+    elif sent_at.tzinfo is None:
+        utc_dt = sent_at.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = sent_at.astimezone(timezone.utc)
+
+    iran_dt = utc_dt.astimezone(IRAN_TZ)
+    return (
+        iran_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        utc_dt.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+
+def format_anonymous_metadata(
+    request_id: str,
+    iran_time_str: str,
+    utc_time_str: str,
+) -> str:
+    """Build an anonymous metadata block (request ID + Iran/UTC timestamps, no sender info)."""
+    return (
+        f"📩 <b>پیام ناشناس جدید</b> | <b>کد درخواست:</b> <code>{html.escape(request_id)}</code>\n"
+        f"🕒 <b>ایران:</b> <code>{html.escape(iran_time_str)}</code> (UTC+03:30)\n"
+        f"🌐 <b>UTC:</b> <code>{html.escape(utc_time_str)}</code> UTC"
+    )
+
+
+def format_anonymous_text_message(
+    text: str,
+    request_id: str,
+    iran_time_str: str,
+    utc_time_str: str,
+) -> str:
+    """Build an anonymous HTML text message with request ID and Iran/UTC timestamps."""
+    return (
+        f"📩 <b>پیام ناشناس جدید</b> | <b>کد درخواست:</b> <code>{html.escape(request_id)}</code>\n\n"
+        f"💬 {html.escape(text)}\n\n"
+        f"🕒 <b>ایران:</b> <code>{html.escape(iran_time_str)}</code> (UTC+03:30)\n"
+        f"🌐 <b>UTC:</b> <code>{html.escape(utc_time_str)}</code> UTC"
+    )
+
+
+def format_anonymous_media_caption(
+    caption: str | None,
+    request_id: str,
+    iran_time_str: str,
+    utc_time_str: str,
+) -> str:
+    """Build an anonymous HTML caption for captionable media."""
+    meta = format_anonymous_metadata(request_id, iran_time_str, utc_time_str)
+    if caption:
+        return f"{html.escape(caption)}\n\n{meta}"
+    return meta
+
+
+def format_sender_header(
+    user: User,
+    chat_id: int,
+    title: str = "🕵️ اطلاعات فرستنده",
+    request_id: str | None = None,
+    iran_time_str: str | None = None,
+    utc_time_str: str | None = None,
+) -> str:
     """Build an HTML-formatted Persian sender identity block for the bot owner."""
     full_name = html.escape(user.full_name or "نامشخص")
     username = f"@{html.escape(user.username)}" if user.username else "<i>ندارد</i>"
     profile_link = f'<a href="tg://user?id={user.id}">{full_name}</a>'
-    return (
-        f"<b>{html.escape(title)}</b>\n\n"
-        f"👤 <b>نام:</b> {profile_link}\n"
-        f"🔗 <b>یوزرنیم:</b> {username}\n"
-        f"🆔 <b>آیدی عددی (User ID):</b> <code>{user.id}</code>\n"
-        f"💬 <b>چت آیدی (Chat ID):</b> <code>{chat_id}</code>"
-    )
+
+    header_line = f"<b>{html.escape(title)}</b>"
+    if request_id:
+        header_line += f" | <b>کد درخواست:</b> <code>{html.escape(request_id)}</code>"
+
+    lines = [
+        header_line,
+        "",
+        f"👤 <b>نام:</b> {profile_link}",
+        f"🔗 <b>یوزرنیم:</b> {username}",
+        f"🆔 <b>آیدی عددی (User ID):</b> <code>{user.id}</code>",
+        f"💬 <b>چت آیدی (Chat ID):</b> <code>{chat_id}</code>",
+    ]
+    if iran_time_str and utc_time_str:
+        lines.append(
+            f"🕒 <b>ایران:</b> <code>{html.escape(iran_time_str)}</code> (UTC+03:30) | "
+            f"🌐 <b>UTC:</b> <code>{html.escape(utc_time_str)}</code>"
+        )
+    return "\n".join(lines)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -104,7 +187,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(
             "👑 <b>حالت مالک فعال است</b>\n\n"
             f"🔗 <b>لینک پیام ناشناس شما:</b>\n{ref_link}\n\n"
-            "هر کسی با این لینک ربات را استارت کند یا پیام بفرستد، فوراً همراه با نام، یوزرنیم، آیدی عددی و چت آیدی به شما اطلاع داده می‌شود و در دیتابیس ذخیره می‌گردد.\n\n"
+            "هر پیامی که دریافت شود، ابتدا به‌صورت جداگانه و کاملاً ناشناس همراه با کد درخواست و زمان ایران/UTC ارسال می‌شود (مناسب برای فوروارد کردن)، و بلافاصله اطلاعات فرستنده روی همان پیام ریپلای می‌گردد.\n\n"
             f"💾 <b>دیتابیس فعال:</b> {db_mode}\n\n"
             "<b>دستورات:</b>\n"
             "• <code>/stats</code> — آمار کل کاربران، استارت‌ها و پیام‌ها\n"
@@ -112,7 +195,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "• <code>/export</code> — دریافت فایل بکاپ کامل دیتابیس (JSON)\n"
             "• <code>/block &lt;user_id&gt;</code> — مسدود کردن کاربر\n"
             "• <code>/unblock &lt;user_id&gt;</code> — رفع مسدودیت کاربر\n"
-            "• برای پاسخ دادن، روی هر پیام دریافتی ریپلای (Reply) کنید.",
+            "• برای پاسخ دادن، روی پیام ناشناس یا پیام اطلاعات فرستنده ریپلای (Reply) کنید.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -131,13 +214,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         start_param=start_param,
     )
 
+    iran_time_str, utc_time_str = format_sent_timestamps(message.date)
     param_line = (
         f"\n🔗 <b>پارامتر لینک:</b> <code>{html.escape(start_param)}</code>"
         if start_param
         else "\n🔗 <b>پارامتر لینک:</b> <i>بدون پارامتر</i>"
     )
     notify_text = (
-        f"{format_sender_header(user, message.chat_id, title='🔔 کاربر جدید ربات را استارت کرد!')}"
+        f"{format_sender_header(user, message.chat_id, title='🔔 کاربر جدید ربات را استارت کرد!', iran_time_str=iran_time_str, utc_time_str=utc_time_str)}"
         f"{param_line}\n"
         f"🔢 <b>تعداد استارت:</b> {start_count}"
     )
@@ -302,7 +386,7 @@ async def _handle_owner_reply(message: Message, context: ContextTypes.DEFAULT_TY
     replied = message.reply_to_message
     if not replied:
         await message.reply_text(
-            "↩️ برای پاسخ دادن، روی یکی از پیام‌های دریافتی ریپلای (Reply) کنید."
+            "↩️ برای پاسخ دادن، روی پیام ناشناس یا پیام اطلاعات فرستنده ریپلای (Reply) کنید."
         )
         return
 
@@ -313,11 +397,15 @@ async def _handle_owner_reply(message: Message, context: ContextTypes.DEFAULT_TY
 
     try:
         if message.text:
-            await context.bot.send_message(
-                chat_id=sender_id,
-                text=f"💬 <b>پاسخ جدید:</b>\n{html.escape(message.text)}",
-                parse_mode=ParseMode.HTML,
-            )
+            if len(message.text) + 20 <= 4096:
+                await context.bot.send_message(
+                    chat_id=sender_id,
+                    text=f"💬 <b>پاسخ جدید:</b>\n{html.escape(message.text)}",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await context.bot.send_message(chat_id=sender_id, text="💬 پاسخ جدید:")
+                await context.bot.send_message(chat_id=sender_id, text=message.text)
         else:
             await context.bot.send_message(chat_id=sender_id, text="💬 پاسخ جدید:")
             await message.copy(chat_id=sender_id)
@@ -328,7 +416,7 @@ async def _handle_owner_reply(message: Message, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Forward incoming messages to the owner with sender identity, or route owner replies."""
+    """Send anonymous message with request ID & Iran/UTC times, then reply with sender identity."""
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
@@ -347,52 +435,99 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
         await message.reply_text("🚫 شما امکان ارسال پیام به این ربات را ندارید.")
         return
 
-    header = format_sender_header(user, message.chat_id)
     sender_name = user.full_name or "نامشخص"
+    request_id = db.generate_request_id()
+    iran_time_str, utc_time_str = format_sent_timestamps(message.date)
+    info_text = format_sender_header(
+        user,
+        message.chat_id,
+        title="🕵️ اطلاعات فرستنده",
+        request_id=request_id,
+        iran_time_str=iran_time_str,
+        utc_time_str=utc_time_str,
+    )
 
     try:
+        meta_msg: Message | None = None
+
         if message.text:
-            body = f"{header}\n\n💬 <b>متن پیام:</b>\n{html.escape(message.text)}"
-            sent = await context.bot.send_message(
-                chat_id=owner_id,
-                text=body,
-                parse_mode=ParseMode.HTML,
-            )
-            db.record_message(
-                sent.message_id,
-                user.id,
-                user.username,
-                sender_name,
-                chat_id=message.chat_id,
-                message_type="text",
-                content_preview=message.text[:500],
-            )
+            message_type = "text"
+            content_preview = message.text[:500]
+            if len(message.text) + 160 <= 4096:
+                anon_body = format_anonymous_text_message(
+                    message.text,
+                    request_id,
+                    iran_time_str,
+                    utc_time_str,
+                )
+                anon_msg = await context.bot.send_message(
+                    chat_id=owner_id,
+                    text=anon_body,
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                anon_msg = await context.bot.send_message(
+                    chat_id=owner_id,
+                    text=message.text,
+                )
+                meta_msg = await context.bot.send_message(
+                    chat_id=owner_id,
+                    text=format_anonymous_metadata(request_id, iran_time_str, utc_time_str),
+                    parse_mode=ParseMode.HTML,
+                    reply_to_message_id=anon_msg.message_id,
+                )
         else:
-            header_msg = await context.bot.send_message(
-                chat_id=owner_id,
-                text=header,
-                parse_mode=ParseMode.HTML,
+            message_type = "media"
+            content_preview = message.caption[:500] if message.caption else None
+            supports_caption = bool(
+                message.photo
+                or message.video
+                or message.animation
+                or message.document
+                or message.audio
+                or message.voice
             )
-            copied = await message.copy(chat_id=owner_id)
-            media_preview = message.caption[:500] if message.caption else None
-            db.record_message(
-                header_msg.message_id,
-                user.id,
-                user.username,
-                sender_name,
-                chat_id=message.chat_id,
-                message_type="media",
-                content_preview=media_preview,
-            )
-            db.record_message(
-                copied.message_id,
-                user.id,
-                user.username,
-                sender_name,
-                chat_id=message.chat_id,
-                message_type="media",
-                content_preview=media_preview,
-            )
+            caption_len = len(message.caption) if message.caption else 0
+            if supports_caption and (caption_len + 140) <= 1024:
+                anon_caption = format_anonymous_media_caption(
+                    message.caption,
+                    request_id,
+                    iran_time_str,
+                    utc_time_str,
+                )
+                anon_msg = await message.copy(
+                    chat_id=owner_id,
+                    caption=anon_caption,
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                anon_msg = await message.copy(chat_id=owner_id)
+                meta_msg = await context.bot.send_message(
+                    chat_id=owner_id,
+                    text=format_anonymous_metadata(request_id, iran_time_str, utc_time_str),
+                    parse_mode=ParseMode.HTML,
+                    reply_to_message_id=anon_msg.message_id,
+                )
+
+        info_msg = await context.bot.send_message(
+            chat_id=owner_id,
+            text=info_text,
+            parse_mode=ParseMode.HTML,
+            reply_to_message_id=anon_msg.message_id,
+        )
+
+        db.record_message(
+            owner_msg_id=anon_msg.message_id,
+            sender_id=user.id,
+            sender_username=user.username,
+            sender_name=sender_name,
+            chat_id=message.chat_id,
+            message_type=message_type,
+            content_preview=content_preview,
+            request_id=request_id,
+            info_msg_id=info_msg.message_id,
+            meta_msg_id=meta_msg.message_id if meta_msg else None,
+        )
 
         await message.reply_text("✅ پیام شما با موفقیت ارسال شد!")
     except TelegramError as exc:
@@ -512,7 +647,8 @@ def main() -> None:
     )
     if base_webhook_url:
         port = int(os.getenv("PORT", "10000"))
-        webhook_url = f"{base_webhook_url.rstrip('/')}/webhook"
+        cleaned = base_webhook_url.rstrip("/")
+        webhook_url = cleaned if cleaned.endswith("/webhook") else f"{cleaned}/webhook"
         secret_token = os.getenv("WEBHOOK_SECRET", "").strip() or None
         asyncio.run(run_webhook_server(app, port, webhook_url, secret_token))
     else:
